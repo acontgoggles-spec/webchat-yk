@@ -1,0 +1,13 @@
+services:
+  coturn:
+    image: coturn/coturn:latest
+    container_name: webchat-yk-turn
+    restart: unless-stopped
+    # host networking is the standard way to run coturn: a TURN relay
+    # needs a wide UDP port range, and mapping each port individually
+    # through Docker's NAT isn't practical. Linux only — on macOS/Windows
+    # run coturn directly on a Linux VPS instead.
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]

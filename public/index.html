@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover">
+<title>WebChat-YK — Chat instantly, no sign-up</title>
+<meta name="description" content="WebChat-YK: create or join a chat room with a code, share files & voice notes, scan QR to join — no login needed.">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/fflate@0.8.2/umd/index.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+</head>
+<body data-theme="glass">
+
+<div id="bg-orbs" aria-hidden="true">
+  <div class="orb orb1"></div>
+  <div class="orb orb2"></div>
+  <div class="orb orb3"></div>
+</div>
+
+<!-- ======================= LOBBY ======================= -->
+<div id="lobby" class="screen active">
+  <header class="topbar">
+    <div class="brand"><span class="logo"><i data-lucide="message-circle" class="ic"></i></span> WebChat<span class="accent">-YK</span></div>
+    <button id="themeBtn" class="icon-btn" title="Change theme"><i data-lucide="palette" class="ic"></i></button>
+  </header>
+
+  <main class="lobby-wrap">
+
+    <!-- Step 1: choose Create or Join -->
+    <div id="chooserView" class="chooser-view">
+      <h1 class="hero-title">WebChat<span class="accent">-YK</span></h1>
+      <p class="hero-tagline">Real-time rooms · No accounts · No fuss</p>
+
+      <div class="choice-cards">
+        <button type="button" class="choice-card" id="chooseCreate">
+          <span class="choice-icon"><i data-lucide="sparkles" class="ic"></i></span>
+          <span class="choice-title">Create Room</span>
+          <span class="choice-desc">Start a chat and share the code with anyone.</span>
+        </button>
+        <button type="button" class="choice-card" id="chooseJoin">
+          <span class="choice-icon"><i data-lucide="log-in" class="ic"></i></span>
+          <span class="choice-title">Join Room</span>
+          <span class="choice-desc">Enter a code or scan a QR to jump in.</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Step 2: the actual form -->
+    <div id="formView" class="form-view hidden">
+      <button type="button" class="back-link" id="backToChooser"><i data-lucide="arrow-left" class="ic"></i> Back</button>
+
+      <div class="lobby-card glass-panel">
+        <!-- CREATE -->
+        <div class="tab-panel hidden" id="panel-create">
+          <h2 class="panel-heading"><i data-lucide="sparkles" class="ic"></i> Create Room</h2>
+          <label for="createName">Your name</label>
+          <input id="createName" maxlength="24" placeholder="e.g. Yashika" autocomplete="off">
+
+          <label for="createRoomName">Room name <span class="opt-tag">(optional)</span></label>
+          <input id="createRoomName" maxlength="40" placeholder="e.g. Weekend Hangout" autocomplete="off">
+
+          <label>Room privacy</label>
+          <div class="mode-toggle">
+            <button type="button" class="mode-opt active" data-mode="public"><i data-lucide="globe" class="ic"></i> Public</button>
+            <button type="button" class="mode-opt" data-mode="private"><i data-lucide="lock" class="ic"></i> Private</button>
+          </div>
+          <p class="hint" id="modeHint">Anyone with the room code can join instantly.</p>
+
+          <button class="primary-btn" id="createBtn">Create Room</button>
+        </div>
+
+        <!-- JOIN -->
+        <div class="tab-panel hidden" id="panel-join">
+          <h2 class="panel-heading"><i data-lucide="log-in" class="ic"></i> Join Room</h2>
+          <label for="joinName">Your name</label>
+          <input id="joinName" maxlength="24" placeholder="e.g. Aryan" autocomplete="off">
+
+          <label for="joinCode">Room code</label>
+          <input id="joinCode" maxlength="8" placeholder="e.g. AB12CD34" class="code-input" autocomplete="off">
+
+          <button class="primary-btn" id="joinBtn">Join Room</button>
+          <button class="secondary-btn" id="scanBtn"><i data-lucide="qr-code" class="ic"></i> Scan QR to Join</button>
+          <p class="error-text" id="joinError"></p>
+        </div>
+      </div>
+    </div>
+
+    <p class="footer-note">WebChat-YK</p>
+  </main>
+</div>
+
+<!-- ======================= QR SCANNER MODAL ======================= -->
+<div id="scanModal" class="modal hidden">
+  <div class="modal-content glass-panel">
+    <div class="modal-head">
+      <h3>Scan a Room QR Code</h3>
+      <button class="icon-btn" id="closeScan"><i data-lucide="x" class="ic"></i></button>
+    </div>
+    <div id="qr-reader"></div>
+    <p class="hint">Point your camera at the host's QR code.</p>
+  </div>
+</div>
+
+<!-- ======================= PENDING APPROVAL (joiner) ======================= -->
+<div id="pendingOverlay" class="modal hidden">
+  <div class="modal-content glass-panel center-text">
+    <div class="spinner"></div>
+    <h3>Waiting for host approval…</h3>
+    <p>This is a private room. Sit tight while the host reviews your request.</p>
+    <button class="secondary-btn" id="cancelPending">Cancel</button>
+  </div>
+</div>
+
+<!-- Mic/camera permission help modal -->
+<div id="permissionModal" class="modal hidden">
+  <div class="modal-content glass-panel">
+    <div class="modal-head">
+      <h3 id="permTitle">Camera &amp; microphone access needed</h3>
+      <button class="icon-btn" id="closePermModal"><i data-lucide="x" class="ic"></i></button>
+    </div>
+    <p id="permMessage" class="hint perm-message"></p>
+    <ol id="permSteps" class="perm-steps"></ol>
+    <div class="call-modal-actions">
+      <button class="secondary-btn" id="permCancelBtn">Cancel</button>
+      <button class="primary-btn" id="permRetryBtn">Try Again</button>
+    </div>
+  </div>
+</div>
+
+<!-- Incoming call modal -->
+<div id="incomingCallModal" class="modal incoming-call-modal hidden">
+  <div class="incoming-call-screen">
+    <div class="incoming-call-status" id="incomingCallStatus">Incoming call</div>
+    <div class="incoming-call-avatar" id="incomingCallAvatar">
+      <span id="incomingCallInitials">?</span>
+      <div class="incoming-call-avatar-ring"></div>
+      <div class="incoming-call-avatar-ring delay"></div>
+    </div>
+    <h2 id="incomingCallTitle">Someone</h2>
+    <p id="incomingCallSubtitle" class="incoming-call-subtitle"></p>
+    <div class="incoming-call-actions">
+      <button type="button" class="incoming-call-btn decline" id="declineCallBtn" title="Decline">
+        <i data-lucide="phone-off" class="ic"></i>
+        <span>Decline</span>
+      </button>
+      <button type="button" class="incoming-call-btn accept" id="acceptCallBtn" title="Accept">
+        <i data-lucide="phone" class="ic"></i>
+        <span>Accept</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Active call floating panel -->
+<div id="callPanel" class="call-panel glass-panel hidden">
+  <div class="call-panel-head">
+    <span id="callPanelTitle">Voice call</span>
+    <span id="callPanelTimer">00:00</span>
+    <button type="button" class="icon-btn call-minimize-btn" id="callMinimizeBtn" title="Minimize"><i data-lucide="chevron-down" class="ic"></i></button>
+    <button type="button" class="icon-btn call-maximize-btn" id="callMaximizeBtn" title="Maximize"><i data-lucide="maximize-2" class="ic"></i></button>
+  </div>
+  <div id="callVideos" class="call-videos"></div>
+  <div class="call-controls">
+    <button type="button" class="call-ctrl-btn" id="callMuteBtn" title="Mute microphone"><i data-lucide="mic" class="ic"></i></button>
+    <button type="button" class="call-ctrl-btn hidden" id="callCamBtn" title="Turn camera off"><i data-lucide="video" class="ic"></i></button>
+    <button type="button" class="call-ctrl-btn danger" id="callLeaveBtn" title="Leave call"><i data-lucide="phone-off" class="ic"></i></button>
+  </div>
+</div>
+
+<div id="requestToastContainer" class="toast-stack"></div>
+<div id="toastContainer" class="toast-stack"></div>
+
+<!-- WhatsApp-style message context menu (long-press / right-click / tap ⋯) -->
+<div id="msgMenuBackdrop" class="msg-menu-backdrop hidden"></div>
+<div id="messageContextMenu" class="message-context-menu hidden" role="menu"></div>
+
+<!-- ======================= CHAT SCREEN ======================= -->
+<div id="chatScreen" class="screen">
+  <div class="chat-shell">
+
+    <div id="sidebarOverlay" class="sidebar-overlay hidden"></div>
+
+    <aside id="sidebar" class="sidebar glass-panel">
+      <div class="sidebar-head">
+        <div class="brand small"><span class="logo"><i data-lucide="message-circle" class="ic"></i></span> WebChat-YK</div>
+        <button class="icon-btn mobile-only" id="closeSidebar"><i data-lucide="x" class="ic"></i></button>
+      </div>
+
+      <div class="room-info">
+        <div class="room-code-box">
+          <span id="roomCodeDisplay">------</span>
+          <button id="copyCodeBtn" class="icon-btn" title="Copy invite link (includes encryption key)"><i data-lucide="link" class="ic"></i></button>
+        </div>
+        <span id="roomModeBadge" class="badge">Public</span>
+      </div>
+
+      <div id="fingerprintDisplay" class="fingerprint-display" style="display:none"></div>
+
+      <div class="qr-box-wrap">
+        <div id="qrBox" class="qr-box"></div>
+        <p class="hint">Scan to join this room</p>
+      </div>
+
+      <div class="participants-section">
+        <h4>Participants (<span id="participantCount">0</span>)</h4>
+        <ul id="participantsList"></ul>
+      </div>
+
+      <button class="danger-btn" id="leaveBtn"><i data-lucide="log-out" class="ic"></i> Leave Room</button>
+      <button class="danger-btn outline hidden" id="closeRoomBtn"><i data-lucide="door-closed" class="ic"></i> Close Room for Everyone</button>
+    </aside>
+
+    <main class="chat-main">
+      <header class="chat-header">
+        <button class="icon-btn" id="openSidebar" title="Toggle sidebar"><i data-lucide="menu" class="ic"></i></button>
+        <div class="chat-header-title">
+          <strong id="headerRoomName">Room</strong>
+          <span id="typingIndicator" class="typing-indicator"></span>
+        </div>
+        <div class="header-actions">
+          <span id="e2eeBadge" class="e2ee-badge"></span>
+          <div class="call-btn-group">
+            <button type="button" class="icon-btn call-toggle" id="callToggleBtn" title="Call">
+              <i data-lucide="phone" class="ic"></i>
+            </button>
+            <div class="call-inline">
+              <button class="icon-btn" id="callAudioBtn" title="Start voice call"><i data-lucide="phone" class="ic"></i></button>
+              <button class="icon-btn" id="callVideoBtn" title="Start video call"><i data-lucide="video" class="ic"></i></button>
+            </div>
+            <div class="call-popover" id="callPopover">
+              <button type="button" class="call-popover-item" id="popVoiceCall">
+                <i data-lucide="phone" class="ic"></i><span>Voice call</span>
+              </button>
+              <button type="button" class="call-popover-item" id="popVideoCall">
+                <i data-lucide="video" class="ic"></i><span>Video call</span>
+              </button>
+            </div>
+          </div>
+          <div class="requests-wrap">
+            <button class="icon-btn" id="requestsBtn" title="Join requests">
+              <i data-lucide="inbox" class="ic"></i><span id="requestsBadge" class="badge-dot hidden">0</span>
+            </button>
+            <div id="requestsPanel" class="requests-panel glass-panel hidden">
+              <div class="requests-panel-head">Join Requests</div>
+              <ul id="requestsList"><li class="requests-empty">No requests yet.</li></ul>
+            </div>
+          </div>
+          <button class="icon-btn" id="themeBtn2" title="Change theme"><i data-lucide="palette" class="ic"></i></button>
+        </div>
+      </header>
+
+      <div id="messages" class="messages"></div>
+
+      <div id="composerContext" class="composer-context hidden">
+        <div class="composer-context-body">
+          <span id="composerContextLabel" class="composer-context-label">Replying to</span>
+          <span id="composerContextText" class="composer-context-text"></span>
+        </div>
+        <button type="button" class="icon-btn" id="composerContextCancel"><i data-lucide="x" class="ic"></i></button>
+      </div>
+
+      <div id="recordingBar" class="recording-bar hidden">
+        <span class="rec-dot"></span>
+        <span id="recordTime">0:00</span>
+        <span class="rec-label">Recording voice note…</span>
+        <button type="button" class="icon-btn" id="cancelRecordBtn"><i data-lucide="x" class="ic"></i></button>
+        <button type="button" class="primary-btn small" id="stopRecordBtn"><i data-lucide="send" class="ic"></i> Send</button>
+      </div>
+
+      <div id="emojiPicker" class="emoji-picker hidden"></div>
+
+      <form id="messageForm" class="composer glass-panel">
+        <button type="button" class="icon-btn" id="emojiBtn" title="Emoji"><i data-lucide="smile" class="ic"></i></button>
+        <div class="attach-group">
+          <button type="button" class="icon-btn attach-toggle" id="attachToggleBtn" title="Attach">
+            <i data-lucide="paperclip" class="ic"></i>
+          </button>
+          <div class="attach-stack">
+            <button type="button" class="icon-btn" id="fileBtn" title="Send file(s)"><i data-lucide="paperclip" class="ic"></i></button>
+            <button type="button" class="icon-btn" id="folderBtn" title="Send a whole folder"><i data-lucide="folder" class="ic"></i></button>
+          </div>
+        </div>
+        <input type="file" id="fileInput" accept="*/*" multiple hidden>
+        <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
+        <textarea id="messageInput" placeholder="Type a message…" autocomplete="off" rows="1"></textarea>
+        <button type="button" class="icon-btn" id="micBtn" title="Record voice note"><i data-lucide="mic" class="ic"></i></button>
+        <button type="submit" class="send-btn" id="sendBtn" title="Send"><i data-lucide="send" class="ic"></i></button>
+      </form>
+    </main>
+  </div>
+</div>
+
+<script src="/socket.io/socket.io.js"></script>
+<script src="direct-upload.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

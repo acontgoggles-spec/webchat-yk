@@ -1,0 +1,23 @@
+# Render Blueprint (optional) — New + > Blueprint > pick this repo, or create the service by hand (see DEPLOY.md).
+services:
+  - type: web
+    name: webchat-yk
+    runtime: node
+    plan: free
+    # region: singapore        # pick the region closest to your users (uncomment + edit)
+    buildCommand: npm install --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Cloudflare R2 (file storage). Render asks you for these when the Blueprint is created.
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false
