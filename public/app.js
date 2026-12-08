@@ -606,6 +606,9 @@
 
   function backToLobby() {
     if (inCall) endCallLocally();
+    if (p2p) { p2p.closeAll(); p2p.clearOffers(); }           // leaving the room stops sharing and receiving
+    sharedFiles.clear();
+    p2pSendUI.clear();
     E2EE.clear();
     closeMessageMenu();
     messageStore.clear();
@@ -975,6 +978,7 @@
         bubble.appendChild(tag);
       }
     } else if (msg.type === 'file') {
+      if (msg.p2p) { fillP2PCard(bubble, msg); return; }
       if (msg.expired) {
         bubble.innerHTML += `<div class="msg-file expired"><span class="file-icon"><i data-lucide="file-x" class="ic"></i></span><div><div>${escapeHtml(msg.fileName || 'File')}</div><div class="file-size">No longer available</div></div></div>`;
         return;
@@ -1373,6 +1377,11 @@
   socket.on('message-deleted', ({ id }) => {
     const stored = messageStore.get(id);
     if (stored) stored.deleted = true;
+    if (stored && stored.p2p && p2p && p2p.isOffered(stored.fileId)) {      // deleting the card stops sharing the file
+      p2p.withdraw(stored.fileId);
+      sharedFiles.delete(stored.fileId);
+      p2pSendUI.delete(stored.fileId);
+    }
     if (activeMenuRow && activeMenuRow.dataset.msgId === id) closeMessageMenu();
     const row = qs(`.msg-row[data-msg-id="${id}"]`);
     if (!row) return;
@@ -1587,6 +1596,10 @@
   // ever in memory at a time, so folder size is bounded only by disk
   // space on both ends — not browser RAM.
   async function zipAndQueueFolder(files) {
+    if (fileMode === 'p2p') {
+      try { await shareFolder(files); } catch (err) { toast(err.message || 'Could not share the folder.'); }
+      return;
+    }
     const folderName = (files[0].webkitRelativePath || files[0].name).split('/')[0] || 'folder';
     const totalInputBytes = files.reduce((s, f) => s + f.size, 0);
 
@@ -1871,6 +1884,7 @@
   async function sendFileWithPreview(rawFile) {
     const prepId = genTempId();
     const file   = await convertHeicIfNeeded(rawFile, prepId);
+    if (fileMode === 'p2p') { await shareFile(file); return; }     // device to device: nothing is uploaded
 
     const tempId     = genTempId();
     const isImage    = isImageType(file.type, file.name);
@@ -2181,14 +2195,223 @@
     { urls: 'stun:stun1.l.google.com:19302' },
   ];
   let iceServers = DEFAULT_ICE_SERVERS;
-  // Ask the server once for STUN (+ TURN, if it's configured) — cheap and
-  // harmless to call up front; falls back to the STUN-only default above
-  // if the request fails or the server doesn't answer in time.
+  let fileMode   = 'server';          // the server decides: 'p2p' = files travel device to device
+
+  // ---------- Device-to-device files ----------
+  // In "p2p" mode a file is never uploaded anywhere: the chat shows a small card, and the bytes travel
+  // browser -> browser over a WebRTC data channel when someone taps Download. The chat server only relays
+  // a few KB of connection set-up (see p2p-files.js). The sender's tab has to stay open meanwhile.
+  const sharedFiles      = new Map();          // fileId -> what THIS device is sharing { file } | { files, folderName }
+  const p2pSendUI        = new Map();          // fileId -> function(activeCount): updates the sender's own card
+  const MEDIA_INLINE_MAX = 25 * 1024 * 1024;   // photos / videos up to this size load straight into the chat
+  const DISK_STREAM_MIN  = 64 * 1024 * 1024;   // bigger files are written straight to disk when the browser can
+  const MEMORY_CAP       = 300 * 1024 * 1024;  // biggest file a browser without disk streaming will accept
+
+  const canP2P = typeof P2PFiles !== 'undefined' && typeof window.RTCPeerConnection === 'function';
+  const p2p = canP2P ? P2PFiles.create({
+    RTC: window.RTCPeerConnection,
+    iceServers: () => iceServers,
+    send: (to, data) => socket.emit('p2p-signal', { to, data }),
+    crypto: {
+      enabled: () => E2EE.enabled,
+      encrypt: (buf) => E2EE.encryptBuffer(buf),
+      decrypt: (buf) => E2EE.decryptBuffer(buf),
+    },
+    onSends: (fileId, n) => { const fn = p2pSendUI.get(fileId); if (fn) fn(n); },
+  }) : null;
+  socket.on('p2p-signal', ({ from, data }) => { if (p2p) p2p.handleSignal(from, data); });
+
+  // Ask the server once for STUN (+ TURN, if it's configured) and how files are shared — cheap and
+  // harmless to call up front; falls back to the STUN-only default above if it doesn't answer in time.
   socket.emit('get-ice-servers', {}, (res) => {
     if (res && res.ok && Array.isArray(res.iceServers) && res.iceServers.length) {
       iceServers = res.iceServers;
     }
+    if (res && res.fileMode) fileMode = res.fileMode;
   });
+
+  async function shareFile(file) {
+    if (!p2p) throw new Error("This browser can't share files device to device.");
+    const replyToSend = replyContext;
+    cancelReply();
+    const fileId = genTempId() + genTempId();
+    p2p.offer(fileId, { source: P2PFiles.fileSource(file) });
+    sharedFiles.set(fileId, { file });
+    try {
+      await emitAck('file-offer', {
+        fileId, fileName: await E2EE.encryptText(file.name), fileType: file.type, fileSize: file.size, folder: false,
+        replyTo: replyToSend ? { ...replyToSend, preview: await E2EE.encryptText(replyToSend.preview) } : null,
+        encrypted: E2EE.enabled, fileEncrypted: E2EE.enabled,
+      });
+    } catch (err) {
+      p2p.withdraw(fileId);
+      sharedFiles.delete(fileId);
+      throw err;
+    }
+  }
+
+  async function shareFolder(files) {
+    if (!p2p) throw new Error("This browser can't share files device to device.");
+    if (typeof fflate === 'undefined') throw new Error('Zip library not loaded. Please check your internet connection.');
+    const folderName = (files[0].webkitRelativePath || files[0].name).split('/')[0] || 'folder';
+    const total = files.reduce((n, f) => n + f.size, 0);
+    const replyToSend = replyContext;
+    cancelReply();
+    const fileId = genTempId() + genTempId();
+    p2p.offer(fileId, { source: P2PFiles.folderSource(files, fflate) });     // zipped on the fly for each downloader
+    sharedFiles.set(fileId, { files, folderName });
+    try {
+      await emitAck('file-offer', {
+        fileId, fileName: await E2EE.encryptText(`${folderName}.zip`), fileType: 'application/zip', fileSize: total, folder: true,
+        replyTo: replyToSend ? { ...replyToSend, preview: await E2EE.encryptText(replyToSend.preview) } : null,
+        encrypted: E2EE.enabled, fileEncrypted: E2EE.enabled,
+      });
+    } catch (err) {
+      p2p.withdraw(fileId);
+      sharedFiles.delete(fileId);
+      throw err;
+    }
+  }
+
+  // The card shown in the chat for a device-to-device file. Nothing is downloaded until someone taps the button.
+  function fillP2PCard(bubble, msg) {
+    const mine    = !!(p2p && p2p.isOffered(msg.fileId));
+    const isHeic  = isHeicType(msg.fileType, msg.fileName);
+    const isImage = isImageType(msg.fileType, msg.fileName) && !isHeic;
+    const isVideo = isVideoType(msg.fileType, msg.fileName);
+    const inline  = (isImage || isVideo) && !msg.folder && msg.fileSize <= MEDIA_INLINE_MAX;
+
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-file p2p-card';
+    const icon = document.createElement('span');
+    icon.className = 'file-icon';
+    icon.innerHTML = `<i data-lucide="${msg.folder ? 'archive' : isImage ? 'image' : isVideo ? 'video' : 'file'}" class="ic"></i>`;
+    const body = document.createElement('div');
+    body.style.flex = '1';
+    body.style.minWidth = '0';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'p2p-name';
+    nameEl.textContent = msg.fileName || 'File';
+    const sizeEl = document.createElement('div');
+    sizeEl.className = 'file-size';
+    sizeEl.textContent = (msg.folder ? '≈ ' : '') + formatBytes(msg.fileSize);
+    const track = document.createElement('div');
+    track.className = 'upload-progress-track inline hidden';
+    const fill = document.createElement('div');
+    fill.className = 'upload-progress-fill';
+    track.appendChild(fill);
+    const statusEl = document.createElement('div');
+    statusEl.className = 'file-size p2p-status';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'p2p-btn';
+    body.appendChild(nameEl); body.appendChild(sizeEl); body.appendChild(track); body.appendChild(statusEl); body.appendChild(btn);
+    wrap.appendChild(icon); wrap.appendChild(body);
+    bubble.appendChild(wrap);
+
+    const ui = { body, btn, statusEl, track, fill, inline, isImage, busy: false, active: null };
+
+    if (mine) {
+      // the sender's own card: no download button, just a reminder and how many people are receiving
+      btn.classList.add('hidden');
+      const idle = 'Shared from this device — keep this tab open until everyone has it.';
+      statusEl.textContent = idle;
+      p2pSendUI.set(msg.fileId, (n) => { statusEl.textContent = n ? `Sending to ${n} ${n === 1 ? 'person' : 'people'}…` : idle; });
+      const local = sharedFiles.get(msg.fileId);
+      if (local && local.file && (isImage || isVideo)) {
+        const el = document.createElement(isImage ? 'img' : 'video');
+        el.className = isImage ? 'chat-image' : 'chat-video';
+        el.src = URL.createObjectURL(local.file);
+        if (!isImage) { el.controls = true; el.preload = 'metadata'; }
+        body.appendChild(el);
+      }
+      return;
+    }
+
+    btn.textContent = inline ? 'Load' : 'Download';
+    statusEl.textContent = 'Stored on the sender’s device — it goes straight from them to you.';
+    btn.addEventListener('click', () => {
+      if (ui.active) { ui.active.cancel(); return; }
+      if (!ui.busy) startP2PDownload(msg, ui);
+    });
+  }
+
+  async function startP2PDownload(msg, ui) {
+    ui.busy = true;
+    const resetButton = (label) => { ui.btn.textContent = label; ui.btn.disabled = false; ui.active = null; ui.busy = false; hide(ui.track); };
+    try {
+      if (!p2p) throw new Error("This browser can't receive files device to device.");
+      const sender = currentParticipants.find((p) => p.pid && p.pid === msg.senderPid);
+      if (!sender) throw new Error('The sender is not in the room right now. Try again when they are back.');
+
+      // Where do the bytes go? Big files are written straight to disk (Chrome / Edge — asked right here,
+      // inside the tap); everything else is collected in memory and then saved or shown in the chat.
+      let sink, toDisk = false;
+      const wantsDisk = !ui.inline && msg.fileSize > DISK_STREAM_MIN && typeof window.showSaveFilePicker === 'function';
+      if (wantsDisk) {
+        try {
+          const handle = await window.showSaveFilePicker({ suggestedName: msg.fileName || 'file' });
+          sink = P2PFiles.writableSink(await handle.createWritable());
+          toDisk = true;
+        } catch (err) {
+          if (err && err.name === 'AbortError') { resetButton(ui.inline ? 'Load' : 'Download'); return; }   // closed the dialog
+          throw err;
+        }
+      } else {
+        if (!ui.inline && msg.fileSize > MEMORY_CAP) {
+          throw new Error(`This browser can only receive files up to ${formatBytes(MEMORY_CAP)}. Open the room in Chrome or Edge on a computer for bigger files.`);
+        }
+        sink = P2PFiles.memorySink({ cap: ui.inline ? MEDIA_INLINE_MAX + 5 * 1024 * 1024 : MEMORY_CAP, type: msg.fileType });
+      }
+
+      show(ui.track);
+      ui.fill.style.width = '0%';
+      ui.statusEl.textContent = 'Connecting to the sender…';
+      ui.btn.textContent = 'Cancel';
+      const dl = p2p.download({
+        fileId: msg.fileId, from: sender.id, expectedSize: msg.folder ? null : msg.fileSize, sink,
+        onProgress: (n) => {
+          const pct = msg.fileSize ? Math.min(99, Math.round(n / msg.fileSize * 100)) : 0;
+          ui.fill.style.width = pct + '%';
+          ui.statusEl.textContent = `Receiving… ${pct}%  (${formatBytes(n)} / ${formatBytes(msg.fileSize)})`;
+        },
+      });
+      ui.active = dl;
+      const { result } = await dl.promise;
+
+      if (toDisk) {
+        ui.statusEl.textContent = 'Saved to your device ✓';
+      } else {
+        const url = URL.createObjectURL(result);
+        const link = document.createElement('a');
+        link.className = 'p2p-save';
+        link.href = url;
+        link.download = msg.fileName || 'file';
+        link.textContent = 'Save';
+        if (ui.inline) {
+          const el = document.createElement(ui.isImage ? 'img' : 'video');
+          el.className = ui.isImage ? 'chat-image' : 'chat-video';
+          el.src = url;
+          if (ui.isImage) { el.alt = msg.fileName || 'Image'; el.addEventListener('click', () => window.open(url, '_blank')); }
+          else { el.controls = true; el.preload = 'metadata'; }
+          ui.body.appendChild(el);
+          ui.statusEl.textContent = 'Received ✓';
+        } else {
+          link.click();                                   // hand the finished file to the browser's downloads
+          link.textContent = 'Save again';
+          ui.statusEl.textContent = 'Received ✓';
+        }
+        ui.body.appendChild(link);
+      }
+      ui.btn.classList.add('hidden');
+      ui.active = null;
+      ui.busy = false;
+      hide(ui.track);
+    } catch (err) {
+      ui.statusEl.textContent = err && err.name === 'AbortError' ? 'Cancelled.' : ((err && err.message) || 'The transfer failed. Please try again.');
+      resetButton('Try again');
+    }
+  }
 
   let localStream    = null;
   let callType        = null;     // 'audio' | 'video'

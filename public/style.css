@@ -894,3 +894,17 @@ button:focus-visible, input:focus-visible{outline:2px solid var(--accent);outlin
 @media (prefers-reduced-motion: reduce){
   *{animation-duration:0.001ms !important;transition-duration:0.001ms !important;}
 }
+
+/* ---------------- Device-to-device file cards ---------------- */
+.p2p-card{min-width:220px;max-width:100%;align-items:flex-start;}
+.p2p-name{font-weight:600;word-break:break-word;}
+.p2p-status{margin-top:4px;line-height:1.35;}
+.p2p-btn{
+  margin-top:8px;padding:7px 18px;border-radius:999px;border:none;cursor:pointer;
+  background:var(--accent-grad);color:#fff;font-weight:700;font-size:13px;
+}
+.p2p-btn:disabled{opacity:.6;cursor:default;}
+.p2p-card .upload-progress-track{width:100%;max-width:none;background:rgba(120,120,160,.28);margin-top:6px;}
+.p2p-card .upload-progress-fill{background:var(--accent);}
+.p2p-card img.chat-image,.p2p-card video.chat-video{margin-top:8px;}
+.p2p-save{display:inline-block;margin-top:6px;font-size:12.5px;font-weight:700;color:inherit;}

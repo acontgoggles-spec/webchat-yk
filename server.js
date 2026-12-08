@@ -31,6 +31,8 @@ const crypto  = require('crypto');
 const helmet  = require('helmet');
 const { Server } = require('socket.io');
 const { createS3 } = require('./lib/r2');
+const { createBudget, meterResponses } = require('./lib/budget');
+const { precompressedStatic } = require('./lib/static');
 
 const app    = express();
 const server = http.createServer(app);
@@ -127,11 +129,47 @@ const MAX_ROOM_VOICE_BYTES    = envInt('MAX_ROOM_VOICE_MB', 20) * MB;       // v
 const MEMORY_SOFT_LIMIT       = envInt('MEMORY_LIMIT_MB', 400) * MB;        // above this RSS: no new rooms / voice notes
 const TRUST_PROXY             = process.env.TRUST_PROXY !== '0';            // set TRUST_PROXY=0 when NOT behind a proxy
 
+// How files are shared:
+//   'p2p'    device to device (browser WebRTC). The server never receives a file byte, so Render's disk,
+//            RAM and outbound-bandwidth quota are untouched. The sender's tab must stay open.
+//   'server' uploaded to the bucket (R2) or to local disk, and downloaded from there.
+// Default: 'server' when a bucket is configured, otherwise 'p2p'.
+const FILE_MODE = (process.env.FILE_MODE === 'server' || process.env.FILE_MODE === 'p2p')
+  ? process.env.FILE_MODE : (R2 ? 'server' : 'p2p');
+const MAX_P2P_SIGNAL_BYTES = 16 * 1024;     // one connection set-up message (SDP / ICE)
+
+// Daily traffic guard: Render's free plan includes only a small monthly outbound allowance, and with no
+// card on file it switches the whole service off when that is used up. Everything this server sends is
+// counted; at 75 % of the day's budget voice notes pause, at 100 % chat pauses until 00:00 UTC.
+// 120 MB a day is about 3.7 GB a month. 0 = off (use it on a paid plan).
+const DAILY_TRAFFIC_BYTES = envInt('DAILY_TRAFFIC_MB', 120) * MB;
+
 // Rate limiting
 const JOIN_MAX_ATTEMPTS  = 10;
 const JOIN_WINDOW_MS     = 60  * 1000;
 const JOIN_BLOCK_MS      = 5   * 60 * 1000;
 const MAX_SOCKETS_PER_IP = envInt('MAX_SOCKETS_PER_IP', 30);
+
+// ── Daily traffic guard ────────────────────────────────────────────────────
+const budget = createBudget({
+  dailyBytes: DAILY_TRAFFIC_BYTES,
+  onLevel: (level, used) => {
+    audit('traffic_level', { level, usedMB: Math.round(used / MB) });
+    const text = level === 'full' ? "The server reached today's traffic limit, so chat is paused until tomorrow."
+      : level === 'high' ? 'Traffic is high today, so voice notes are paused until tomorrow. Text chat still works.'
+      : 'Traffic is back to normal.';
+    setImmediate(() => io.emit('system-message', { text }));
+  },
+  onNewDay: (d) => audit('traffic_day_summary', { usedMB: Math.round(d.usedBytes / MB), limitMB: Math.round(d.limitBytes / MB) }),
+});
+try {   // every packet this server sends to a chat client
+  io.engine.on('connection', (conn) => {
+    conn.on('packetCreate', (p) => {
+      const d = p && p.data;
+      if (d) budget.charge(typeof d === 'string' ? Buffer.byteLength(d) : (d.byteLength || d.length || 0));
+    });
+  });
+} catch (e) { console.error('Traffic metering of chat packets is unavailable:', e.message); }
 
 // ── Structured audit logger ────────────────────────────────────────────────
 // All security events are logged as JSON — pipe to a file with:
@@ -141,10 +179,22 @@ function audit(event, data = {}) {
   console.log('[AUDIT]', JSON.stringify(entry));
 }
 
+app.use(meterResponses(budget));                  // counts every HTTP response byte
+
 // ── Health check (Render health checks + uptime pingers) ───────────────────
 app.get('/healthz', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.status(200).type('text/plain').send('ok');
+});
+
+// Today's traffic, so you can see how close the day is to its limit (and tune DAILY_TRAFFIC_MB).
+app.get('/api/traffic', (_req, res) => {
+  const t = budget.snapshot();
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    level: t.level, usedMB: +(t.usedBytes / MB).toFixed(1), limitMB: Math.round(t.limitBytes / MB),
+    resetsInMinutes: Math.round(t.resetsInMs / 60000), fileMode: FILE_MODE,
+  });
 });
 
 // ── Security: Helmet (15+ headers including HSTS) ─────────────────────────
@@ -184,7 +234,8 @@ app.use((_req, res, next) => {
 // The static site. "no-cache" = the browser re-validates with an ETag on every visit, so a
 // returning visitor costs a ~300-byte 304 instead of ~120 KB (it matters on Render's small free
 // bandwidth quota), and a new deploy is picked up immediately.
-app.use(express.static(path.join(__dirname, 'public'), {
+app.use(precompressedStatic(path.join(__dirname, 'public')));          // html / js / css, brotli or gzip
+app.use(express.static(path.join(__dirname, 'public'), {              // anything else in public/
   setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache'),
 }));
 
@@ -306,7 +357,12 @@ function sanitizeReplyTo(r) {
     preview:    sanitize(r.preview,    600),  // may be E2EE base64 — keep longer
   };
 }
-function participantsArray(room) { return Array.from(room.participants.values()); }
+// pid = stable public id of a person (survives reconnects, unlike the socket id). clientId stays private:
+// it lets a browser re-claim its seat after a drop, so it must never be sent to other people.
+const newPid = () => crypto.randomBytes(8).toString('hex');
+function participantsArray(room) {
+  return Array.from(room.participants.values(), (p) => ({ id: p.id, name: p.name, isHost: p.isHost, pid: p.pid }));
+}
 
 function callParticipantsArray(call) {
   return Array.from(call.participants.values());
@@ -378,6 +434,19 @@ function allowRoomCreate(ip) {
   recent.push(now);
   roomCreateLog.set(ip, recent);
   return true;
+}
+
+// kind: 'voice' (big payloads) | 'chat' (everything else). Returns the message to show, or null if allowed.
+function trafficBlock(kind) {
+  const level = budget.level();
+  if (level === 'full') return "The server reached today's traffic limit, so chat is paused until tomorrow. Please try again then.";
+  if (level === 'high' && kind === 'voice') return 'Traffic is high today, so voice notes are paused until tomorrow. Text chat still works.';
+  return null;
+}
+// People joining mid-day get the room history replayed; while traffic is high the (large) voice notes are left out.
+function historyFor(room) {
+  if (budget.level() === 'ok') return room.messages;
+  return room.messages.map((m) => (m.type === 'audio' && m.fileData ? { ...m, fileData: null, expired: true } : m));
 }
 
 function inRoom(socket) {
@@ -534,6 +603,8 @@ io.on('connection', (socket) => {
   // ── CREATE ROOM ──────────────────────────────────────────────────────────
   socket.on('create-room', ({ name, mode, roomName, clientId, e2eeKey }={}) => {
     if (inRoom(socket)) { socket.emit('create-error', { message:'Leave your current room first.' }); return; }
+    const pausedCreate = trafficBlock('chat');
+    if (pausedCreate) { socket.emit('create-error', { message: pausedCreate }); return; }
     const creatorIp = clientIp(socket);
     if (rooms.size >= MAX_ROOMS || !memoryOk()) {
       audit('room_create_refused', { ip: creatorIp, rooms: rooms.size, reason: rooms.size >= MAX_ROOMS ? 'room_cap' : 'memory' });
@@ -558,13 +629,13 @@ io.on('connection', (socket) => {
     };
     const hostName = safeName(name);
     const cid = safeCid(clientId);
-    room.participants.set(socket.id, { id:socket.id, name:hostName, isHost:true, clientId:cid });
+    room.participants.set(socket.id, { id:socket.id, name:hostName, isHost:true, clientId:cid, pid:newPid() });
     rooms.set(code, room);
     socket.join(code);
     Object.assign(socket.data, { code, name:hostName, clientId:cid });
     audit('room_created', { code, mode:room.mode, host:hostName });
     socket.emit('room-created', { code, mode:room.mode, roomName:room.name,
-      isHost:true, participants:participantsArray(room), messages:room.messages,
+      isHost:true, participants:participantsArray(room), messages:historyFor(room),
       e2eeKey: room.e2eeKey, seenMap: Object.fromEntries(room.seen)});
   });
 
@@ -587,6 +658,8 @@ io.on('connection', (socket) => {
     }
     if (room.participants.has(socket.id)) return;
     if (inRoom(socket)) { socket.emit('join-error', { message:'Leave your current room first.' }); return; }
+    const pausedJoin = trafficBlock('chat');
+    if (pausedJoin) { socket.emit('join-error', { message: pausedJoin }); return; }
     if (room.participants.size >= MAX_PARTICIPANTS) { socket.emit('join-error', { message:'This room is full.' }); return; }
     if (room.mode === 'private' && room.pending.size >= MAX_PENDING_PER_ROOM) {
       socket.emit('join-error', { message:'Too many people are waiting to join this room. Try again later.' }); return;
@@ -599,9 +672,9 @@ io.on('connection', (socket) => {
     if (room.mode==='public') {
       socket.join(code);
       Object.assign(socket.data, { code, name:joinerName, clientId:cid });
-      room.participants.set(socket.id,{id:socket.id,name:joinerName,isHost:false,clientId:cid});
+      room.participants.set(socket.id,{id:socket.id,name:joinerName,isHost:false,clientId:cid,pid:newPid()});
       socket.emit('join-success',{code,mode:room.mode,roomName:room.name,
-        isHost:false,participants:participantsArray(room),messages:room.messages,
+        isHost:false,participants:participantsArray(room),messages:historyFor(room),
         e2eeKey:room.e2eeKey, seenMap:Object.fromEntries(room.seen)});
       socket.to(code).emit('system-message',{text:`${joinerName} joined the room.`});
       io.to(code).emit('participants-update', participantsArray(room));
@@ -624,9 +697,9 @@ io.on('connection', (socket) => {
     const rs = io.sockets.sockets.get(requesterId);
     if (accept&&rs) {
       rs.join(code); rs.data.code=code; rs.data.pendingCode=null;
-      room.participants.set(requesterId,{id:requesterId,name:pu.name,isHost:false,clientId:pu.clientId});
+      room.participants.set(requesterId,{id:requesterId,name:pu.name,isHost:false,clientId:pu.clientId,pid:newPid()});
       rs.emit('join-success',{code,mode:room.mode,roomName:room.name,
-        isHost:false,participants:participantsArray(room),messages:room.messages,
+        isHost:false,participants:participantsArray(room),messages:historyFor(room),
         e2eeKey:room.e2eeKey, seenMap:Object.fromEntries(room.seen)});
       socket.to(code).emit('system-message',{text:`${pu.name} joined the room.`});
       io.to(code).emit('participants-update', participantsArray(room));
@@ -647,12 +720,12 @@ io.on('connection', (socket) => {
     socket.join(code);
     Object.assign(socket.data, { code, name:held.name, clientId:cid });
     const isHost = held.wasHost;
-    room.participants.set(socket.id,{id:socket.id,name:held.name,isHost,clientId:cid});
+    room.participants.set(socket.id,{id:socket.id,name:held.name,isHost,clientId:cid,pid:held.pid||newPid()});
     if (isHost) room.hostId = socket.id;
     // an upload that was running when the connection dropped keeps going under the new socket id
     for (const up of room.uploads.values()) if (up.senderId === held.socketId) up.senderId = socket.id;
     socket.emit('join-success',{code,mode:room.mode,roomName:room.name,
-      isHost,participants:participantsArray(room),messages:room.messages,
+      isHost,participants:participantsArray(room),messages:historyFor(room),
       e2eeKey:room.e2eeKey, seenMap:Object.fromEntries(room.seen)});
     io.to(code).emit('participants-update', participantsArray(room));
   });
@@ -669,6 +742,7 @@ io.on('connection', (socket) => {
       const code = socket.data.code;
       const room = rooms.get(code);
       if (!room || !room.participants.has(socket.id)) return reply({ ok:false, message:'Not in a room.' });
+      if (FILE_MODE === 'p2p') return reply({ ok:false, message:'Files are shared device to device here, not uploaded.' });
       if (!rateOk(socket, 'upload', 12, 60 * 1000)) return reply({ ok:false, message:'Too many uploads at once — please wait a moment.' });
 
       const uploadId = cleanId(data.uploadId);          // also stops path tricks like "../.."
@@ -929,6 +1003,48 @@ io.on('connection', (socket) => {
     cancelUpload(room, id);
   });
 
+  // ── DEVICE-TO-DEVICE FILES ────────────────────────────────────────────────
+  // The server keeps only a small "file card" (name, size, who has it). The bytes travel browser to
+  // browser over a WebRTC data channel; this server just relays the connection set-up messages.
+  socket.on('file-offer', (data = {}, ack) => {
+    const reply = (r) => { if (typeof ack === 'function') ack(r); };
+    const code = socket.data.code;
+    const room = rooms.get(code);
+    if (!room || !room.participants.has(socket.id)) return reply({ ok:false, message:'Not in a room.' });
+    if (FILE_MODE !== 'p2p') return reply({ ok:false, message:'Device-to-device sharing is switched off on this server.' });
+    if (!rateOk(socket, 'offer', 30, 60 * 1000)) return reply({ ok:false, message:'You are sharing too many files at once — please wait a moment.' });
+    const pausedOffer = trafficBlock('chat');
+    if (pausedOffer) return reply({ ok:false, message: pausedOffer });
+    const fileId = cleanId(data.fileId);
+    if (!fileId) return reply({ ok:false, message:'Invalid file id.' });
+    const sender = room.participants.get(socket.id);
+    const payload = {
+      id:genId(), tempId:null,
+      senderId:socket.id, senderPid:sender.pid, senderName:sender.name,
+      type:'file', p2p:true, folder:!!data.folder, fileId,
+      fileName:sanitize(data.fileName || 'file', 2000), fileType:cleanMime(data.fileType),
+      fileSize:Math.max(0, Number(data.fileSize) || 0),
+      replyTo:sanitizeReplyTo(data.replyTo),
+      encrypted:!!data.encrypted, fileEncrypted:!!data.fileEncrypted, time:Date.now(),
+    };
+    room.lastActivity = Date.now();
+    room.messages.push(payload);
+    if (room.messages.length>200) room.messages.shift();
+    io.to(code).emit('chat-message', payload);
+    reply({ ok:true });
+  });
+
+  // Connection set-up messages (offer / answer / ICE) between two people in the same room.
+  socket.on('p2p-signal', ({ to, data } = {}) => {
+    const room = rooms.get(socket.data.code);
+    if (!room || !room.participants.has(socket.id) || !to || !room.participants.has(to)) return;
+    if (!data || typeof data !== 'object' || !rateOk(socket, 'p2psig', 600, 60 * 1000)) return;
+    let size = 0;
+    try { size = JSON.stringify(data).length; } catch (e) { return; }
+    if (size > MAX_P2P_SIGNAL_BYTES) return;
+    io.to(to).emit('p2p-signal', { from: socket.id, data });
+  });
+
   // ── TEXT / AUDIO MESSAGE ─────────────────────────────────────────────────
   socket.on('chat-message', (msg={}, ack) => {
     const reply = (r) => { if (typeof ack==='function') ack(r); };
@@ -939,6 +1055,8 @@ io.on('connection', (socket) => {
       return reply({ ok:false, message:'You are sending messages too fast — slow down a little.' });
     }
     const type = msg.type==='audio'?'audio':'text';
+    const paused = trafficBlock(type==='audio' ? 'voice' : 'chat');
+    if (paused) return reply({ ok:false, message: paused });
     let text = '';
     if (type==='text') {
       text = typeof msg.text==='string' ? msg.text : '';
@@ -968,7 +1086,7 @@ io.on('connection', (socket) => {
     const code=socket.data.code; const room=rooms.get(code); if(!room) return;
     const m=room.messages.find(x=>x.id===id);
     if (!m||m.senderId!==socket.id||m.type!=='text'||m.deleted) return;
-    const t=(text||'').toString().trim(); if(!t||t.length>MAX_TEXT_CHARS||!rateOk(socket,'edit',30,10*1000)) return;
+    const t=(text||'').toString().trim(); if(!t||t.length>MAX_TEXT_CHARS||budget.level()==='full'||!rateOk(socket,'edit',30,10*1000)) return;
     m.text=t; m.edited=true; m.editedAt=Date.now();
     io.to(code).emit('message-edited',{id,text:m.text,editedAt:m.editedAt});
   });
@@ -1033,7 +1151,7 @@ io.on('connection', (socket) => {
 
   // Fetches STUN (+ TURN, if configured) servers for the RTCPeerConnection.
   socket.on('get-ice-servers', (_data, ack) => {
-    if (typeof ack==='function') ack({ ok:true, iceServers: buildIceServers() });
+    if (typeof ack==='function') ack({ ok:true, iceServers: buildIceServers(), fileMode: FILE_MODE });
   });
 
   socket.on('call-join', () => {
@@ -1155,7 +1273,7 @@ io.on('connection', (socket) => {
     if (!immediate&&sock.data.clientId) {
       const cid=sock.data.clientId, wasHost=room.hostId===sock.id, name=sock.data.name;
       const timeout=setTimeout(()=>finalizeRemoval(code,sock.id,cid,name,wasHost), RECONNECT_GRACE_MS);
-      room.pendingRemovals.set(cid,{timeout,socketId:sock.id,name,wasHost});
+      room.pendingRemovals.set(cid,{timeout,socketId:sock.id,name,wasHost,pid:(room.participants.get(sock.id)||{}).pid});
       return;
     }
     finalizeRemoval(code,sock.id,sock.data.clientId,sock.data.name,room.hostId===sock.id);
@@ -1218,9 +1336,12 @@ server.listen(PORT, () => {
   console.log(`\n  WebChat-YK is running!`);
   console.log(`  ➜  Local:  http://localhost:${PORT}`);
   console.log(`  Files saved to: ${UPLOADS_DIR}`);
-  console.log(R2
+  console.log(FILE_MODE === 'p2p'
+    ? '  File sharing:   device to device (WebRTC) — the server never receives file bytes'
+    : R2
     ? `  File storage:   bucket "${R2.bucket}" (browsers upload directly) — max ${formatBytes(MAX_FILE_BYTES)} per file, kept ${FILE_TTL_MS / 3600000} h`
     : `  File storage:   local disk — max ${formatBytes(MAX_LOCAL_FILE_BYTES)} per file, ${formatBytes(MAX_LOCAL_STORAGE_BYTES)} total, kept ${FILE_TTL_MS / 3600000} h`);
+  console.log(`  Traffic guard:  ${DAILY_TRAFFIC_BYTES ? formatBytes(DAILY_TRAFFIC_BYTES) + ' per day (voice pauses at 75 %, chat at 100 %)' : 'off'}`);
   console.log('');
   if (!TURN_URL || !TURN_SECRET) {
     console.log('  TURN server not configured (optional) — calling still works fine via STUN');

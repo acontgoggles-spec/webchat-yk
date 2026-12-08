@@ -1,4 +1,4 @@
-# Render Blueprint (optional) — New + > Blueprint > pick this repo, or create the service by hand (see DEPLOY.md).
+# Render Blueprint (optional) — New + > Blueprint > pick this repo. You can also create the service by hand (see DEPLOY.md).
 services:
   - type: web
     name: webchat-yk
@@ -12,12 +12,6 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "22"
-      # Cloudflare R2 (file storage). Render asks you for these when the Blueprint is created.
-      - key: R2_ACCOUNT_ID
-        sync: false
-      - key: R2_ACCESS_KEY_ID
-        sync: false
-      - key: R2_SECRET_ACCESS_KEY
-        sync: false
-      - key: R2_BUCKET
-        sync: false
+      # Files go device to device by default, so nothing else is needed.
+      # Only if you later add Cloudflare R2 (server-side file storage), add these in Render's Environment tab:
+      #   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET
